@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FabricDsl/FabricDsl.fsproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/FabricDsl.Tests/FabricDsl.Tests.fsproj" />
+  </Folder>
+</Solution>
