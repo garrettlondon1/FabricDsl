@@ -55,6 +55,32 @@ See `samples/Contoso.fsx` for a runnable version that uses most features.
 
 `Fabric.exportGit` also writes a fabric-cicd `parameter.yml` from variable value sets.
 
+## Pulling API data and files (scheduled jobs)
+
+A notebook can pull external data and run on a schedule:
+
+```fsharp
+notebook "PullCrmOrders" {
+    lakehouse "SalesLake"
+    Api.get "https://api.contoso-crm.com/v2/orders" "crm"
+    |> Api.bearer (Secret.keyVault "https://contoso-kv.vault.azure.net/" "crm-token")
+    |> Api.records "data"          // dotted path to the record array
+    |> Api.nextLink "paging.next"  // or pageNumber / offset / cursor
+    |> Spark.restApi
+    Spark.appendDelta "crm" "CrmOrders"
+    Spark.download "https://partner.example.com/prices.csv" "Files/raw/prices.csv"
+    Spark.readCsv "Files/raw/prices.csv" "prices"
+    Spark.writeDelta "prices" "Prices"
+    everyHours 6
+}
+```
+
+- **Auth.** `Api.bearer`, `apiKeyHeader`, `apiKeyQuery`, `basic` and `oauth2` (client credentials) are supported.
+- **Secrets.** `Secret.keyVault` compiles to `notebookutils.credentials.getSecret` at run time, using the identity that runs the notebook. Nothing secret is stored in the definition.
+- **Retries.** Retries on 429 and 5xx honour `Retry-After`. Rows get an `_ingested_at` column; turn it off with `Api.noIngestStamp`.
+- **Files.** Use `Spark.readCsv`, `readCsvWith`, `readJson`, `readParquet`, `readExcel` and `readExcelSheet` (the Excel readers need `openpyxl` in the Environment). `Spark.download` and `downloadWith` land HTTP files in `Files/`.
+- **No-code alternative.** A pipeline Copy activity with the REST connector, using a Fabric Connection backed by a Key Vault reference.
+
 ## Layers
 
 | Layer | File | What it does |

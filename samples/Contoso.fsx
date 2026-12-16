@@ -38,6 +38,22 @@ let sales =
             Spark.writeDelta "customers" "Customers"
         }
 
+        // Pull a paged REST API every 6 hours; the secret stays in Key Vault.
+        notebook "PullCrmOrders" {
+            lakehouse "SalesLake"
+            Api.get "https://api.contoso-crm.com/v2/orders" "crm"
+            |> Api.bearer (Secret.keyVault "https://contoso-kv.vault.azure.net/" "crm-token")
+            |> Api.records "data"
+            |> Api.nextLink "paging.next"
+            |> Spark.restApi
+            Spark.appendDelta "crm" "CrmOrders"
+            // Land a partner CSV export, then load it.
+            Spark.download "https://partner.example.com/export/prices.csv" "Files/raw/prices.csv"
+            Spark.readCsv "Files/raw/prices.csv" "prices"
+            Spark.writeDelta "prices" "Prices"
+            everyHours 6
+        }
+
         pipeline "Nightly" {
             runNotebook "LoadSales"
             refreshModel "Sales"

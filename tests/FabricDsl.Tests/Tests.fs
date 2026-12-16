@@ -423,3 +423,39 @@ let ``exportGit writes every new item kind`` () =
         Assert.Contains("LoadSales", File.ReadAllText(Path.Combine(dir, "parameter.yml")) + pipelineJson)
     finally
         if Directory.Exists dir then Directory.Delete(dir, true)
+
+[<Fact>]
+let ``REST API pull compiles to PySpark with Key Vault auth and paging`` () =
+    let src =
+        Api.get "https://api.example.com/v1/orders" "orders"
+        |> Api.oauth2 "https://login.example.com/token" "my-client" (Secret.keyVault "https://kv.vault.azure.net/" "api-secret") (Some "orders.read")
+        |> Api.query "status" "open"
+        |> Api.records "data.items"
+        |> Api.nextLink "links.next"
+    let code = Spark.compile [ Spark.restApi src; Spark.appendDelta "orders" "raw_orders" ]
+    Assert.Contains("notebookutils.credentials.getSecret(\"https://kv.vault.azure.net/\", \"api-secret\")", code)
+    Assert.Contains("\"grant_type\": \"client_credentials\"", code)
+    Assert.Contains("_fdsl_get(_body, \"links.next\")", code)
+    Assert.Contains("_fdsl_get(_body, \"data.items\")", code)
+    Assert.Contains("orders = spark.read.json(", code)
+    Assert.Contains("_ingested_at", code)
+    Assert.Contains(".mode(\"append\")", code)
+
+[<Fact>]
+let ``Offset paging, API key and file downloads compile`` () =
+    let code =
+        Spark.compile
+            [ Api.get "https://api.example.com/items" "items"
+              |> Api.apiKeyHeader "x-api-key" (Secret.keyVault "https://kv.vault.azure.net/" "key")
+              |> Api.offset "offset" "limit" 500
+              |> Spark.restApi
+              Spark.download "https://example.com/export.csv" "Files/raw/export.csv"
+              Spark.readCsvWith [ "delimiter", ";" ] "Files/raw/export.csv" "export"
+              Spark.readExcelSheet "Files/raw/budget.xlsx" "FY27" "budget" ]
+    Assert.Contains("_params[\"limit\"] = 500", code)
+    Assert.Contains("if len(_recs) < 500: break", code)
+    Assert.Contains("_headers[\"x-api-key\"] = notebookutils", code)
+    Assert.Contains("_dest = \"/lakehouse/default/\" + \"Files/raw/export.csv\"", code)
+    Assert.Contains(".option(\"delimiter\", \";\")", code)
+    Assert.Contains("sheet_name=\"FY27\"", code)
+    Assert.Throws<ArgumentException>(fun () -> Spark.compileStep (Spark.restApi (Api.get "" "x")) |> ignore) |> ignore
