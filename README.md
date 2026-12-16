@@ -38,7 +38,22 @@ Fabric.exportGit "./out" sales   // Fabric Git / fabric-cicd folder layout
 // Fabric.deploy (FabricEnvironment.create "dev") sales   // live, via Azure.Identity
 ```
 
-See `samples/Contoso.fsx` for a runnable version.
+See `samples/Contoso.fsx` for a runnable version that uses most features.
+
+## What you can declare
+
+| Area | DSL |
+|---|---|
+| Workspace | `description`, `capacity`, role helpers (`adminGroup`, `viewerServicePrincipal`, …), `workspaceIdentity`, `tags`, `domain`, `folder "Bronze/Raw" [items]`, `connection`, `prune` |
+| CI/CD | `gitHub` / `azureDevOps`, `deploymentPipeline`, `variables { stringVar …; valueSet … }`, `Fabric.promote` |
+| Lakehouse | `lakehouse` / `lakehouseWithSchemas { shortcut …; adlsShortcut …; s3Shortcut …; gcsShortcut … }` |
+| Compute | `notebook { useEnvironment; daily [..] }`, `environment { runtime; pip; executors; sparkProperty }` |
+| Orchestration | `pipeline { runNotebook; refreshModel; invokePipeline; waitSeconds }`, schedules (`everyMinutes`, `everyHours`, `daily`, `weekly`, `inTimeZone`) |
+| Semantic model | Direct Lake or `importFrom`, `dateTable`, `relate`, `role { filter; hideColumn; members }`, `hierarchy`, `calculatedColumn`, `Ytd` / `PriorYear` / `Divide`, `displayFolder`, `formatted`, `sortBy`, `incrementalRefresh`, `calculationGroup`, `perspective`, `translation`, `refreshSchedule` |
+| Reports | `report "R" "Model" { page "P" [ card …; barChart …; slicer … ] }` (thin PBIR) |
+| Other items | `warehouse`, `eventhouse`, `kqlDatabase`, `eventstream`, `dataflow { query … }`, `mirroredDatabase { mirrorTable … }` |
+
+`Fabric.exportGit` also writes a fabric-cicd `parameter.yml` from variable value sets.
 
 ## Layers
 

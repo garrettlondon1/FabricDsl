@@ -10,16 +10,38 @@ let sales =
         capacity "contosof64"
         adminGroup "00000000-0000-0000-0000-000000000001"
         viewerGroup "00000000-0000-0000-0000-000000000002"
+        workspaceIdentity
+        tags [ "finance"; "gold" ]
+        domain "Sales"
+        folder "Gold" [ "SalesLake"; "Sales"; "Sales Overview" ]
 
         lakehouse "SalesLake"
+        warehouse "SalesWarehouse"
+
+        environment "SalesSpark" {
+            runtime "1.3"
+            pip "great-expectations" "1.3.0"
+        }
+
+        variables "Config" {
+            stringVar "RawPath" "Files/raw"
+            valueSet "prod" [ ("RawPath", "abfss://raw@contosoprod.dfs.core.windows.net/") ]
+        }
 
         notebook "LoadSales" {
             lakehouse "SalesLake"
+            useEnvironment "SalesSpark"
             Spark.readCsv "Files/raw/orders.csv" "orders"
             Spark.filter "orders" "Amount > 0"
             Spark.writeDelta "orders" "Orders"
             Spark.readCsv "Files/raw/customers.csv" "customers"
             Spark.writeDelta "customers" "Customers"
+        }
+
+        pipeline "Nightly" {
+            runNotebook "LoadSales"
+            refreshModel "Sales"
+            daily [ "02:00" ] |> inTimeZone "Eastern Standard Time"
         }
 
         semanticModel "Sales" {
@@ -29,21 +51,35 @@ let sales =
 
             table "Orders" {
                 column "OrderId" Int64
-                column "CustomerId" Int64
+                column "CustomerId" Int64 |> hidden
                 column "OrderDate" DateTime
                 column "Amount" Decimal
                 measureFormatted "Revenue" "$#,0.00" (Sum "Amount")
                 measure "Orders" CountRows
+                measure "Revenue YTD" (Ytd "Revenue") |> displayFolder "Time"
+                measure "Revenue PY" (PriorYear "Revenue") |> displayFolder "Time"
             }
 
             table "Customers" {
                 column "CustomerId" Int64
                 column "Name" String
                 column "Region" String
+                column "City" String
+                hiddenColumn "Email" String
+                hierarchy "Geography" [ "Region"; "City" ]
                 measure "Customers" CountRows
             }
 
             relate "Orders.CustomerId" "Customers.CustomerId"
+
+            role "East" {
+                filter "Customers" "[Region] = \"East\""
+                hideColumn "Customers.Email"
+            }
+        }
+
+        report "Sales Overview" "Sales" {
+            page "Summary" [ card "Orders.Revenue"; barChart "Orders.Revenue" "Customers.Region" ]
         }
     }
 
@@ -51,8 +87,10 @@ printfn "Validation: %A" (Fabric.validate sales)
 printfn "%O" (Fabric.planOffline sales)
 
 let out = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "fabricdsl-contoso")
-Fabric.exportGit out sales
+Fabric.exportGit out sales |> ignore
 printfn "Exported to %s" out
 
 // Live deployment (needs `az login` or another Azure.Identity credential):
 // Fabric.deploy (FabricEnvironment.create "dev" |> FabricEnvironment.withWorkspaceSuffix " [dev]") sales
+// Promote through a deployment pipeline:
+// Fabric.promote (FabricEnvironment.create "dev") "Contoso Sales" "Development"

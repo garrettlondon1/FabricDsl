@@ -44,3 +44,10 @@ module Fabric =
         Tmdl.render { WorkspaceId = Ids.placeholderWorkspace; LakehouseId = Ids.placeholderLakehouse (defaultArg model.Lakehouse "") } model
 
     let validate (app: FabricApp) = Validate.app app
+
+    /// Promote everything in one deployment-pipeline stage to the next.
+    let promoteAsync (env: FabricEnvironment) (pipelineName: string) (fromStage: string) (note: string option) (ct: CancellationToken) =
+        Deploy.promote (FabricEnvironment.client env) pipelineName fromStage note ct
+
+    let promote env pipelineName fromStage =
+        (promoteAsync env pipelineName fromStage None CancellationToken.None).GetAwaiter().GetResult()

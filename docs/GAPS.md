@@ -1,5 +1,7 @@
 # DSL gap analysis (from Microsoft Learn, 2026-12)
 
+> **Status:** every P1, P2 and P3 item below is now implemented. See the README's *What you can declare* section. Formats that can't be checked offline (PBIR report, Environment publish, mirroring.json, schedule payloads, tags and domains endpoints) still need a live-tenant smoke test.
+
 **Current scope:** workspace, description, capacity and roles; lakehouse (with schemas); notebook made of Spark steps or raw cells; Direct Lake semantic model with tables, columns, simple measures, a date table, relationships and culture.
 
 ## P1 — what most firms need first

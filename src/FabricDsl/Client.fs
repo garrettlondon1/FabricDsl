@@ -336,3 +336,262 @@ type FabricClient(http: HttpClient, getToken: CancellationToken -> Task<string>,
             let! text = resp.Content.ReadAsStringAsync()
             if not resp.IsSuccessStatusCode then fail resp text
         }
+    /// Call a Power BI REST endpoint (myorg) with the same credential.
+    member private _.PowerBi(meth: HttpMethod, path: string, body: string option, ct: CancellationToken) =
+        task {
+            let! token = getToken ct
+            use req = new HttpRequestMessage(meth, $"https://api.powerbi.com/v1.0/myorg/{path}")
+            req.Headers.Authorization <- AuthenticationHeaderValue("Bearer", token)
+            body |> Option.iter (fun b -> req.Content <- new StringContent(b, Encoding.UTF8, "application/json"))
+            use! resp = http.SendAsync(req, ct)
+            let! text = resp.Content.ReadAsStringAsync()
+            if not resp.IsSuccessStatusCode then fail resp text
+        }
+
+    /// Set a semantic model's scheduled refresh (Power BI API).
+    member c.SetRefreshSchedule(workspaceId: string, semanticModelId: string, days: string list, times: string list, timeZone: string, ?ct) =
+        let value = JsonObject()
+        value["enabled"] <- JsonValue.Create true
+        value["days"] <- JsonArray(days |> List.map (fun d -> JsonValue.Create d :> JsonNode) |> Array.ofList)
+        value["times"] <- JsonArray(times |> List.map (fun t -> JsonValue.Create t :> JsonNode) |> Array.ofList)
+        value["localTimeZoneId"] <- JsonValue.Create timeZone
+        value["notifyOption"] <- JsonValue.Create "NoNotification"
+        let body = JsonObject()
+        body["value"] <- value
+        c.PowerBi(HttpMethod.Patch, $"groups/{workspaceId}/datasets/{semanticModelId}/refreshSchedule", Some(body.ToJsonString()), defaultArg ct CancellationToken.None)
+
+    // ---- Folders ------------------------------------------------------------------------
+
+    /// Workspace folders as (id, displayName, parentFolderId).
+    member _.ListFolders(workspaceId: string, ?ct) =
+        task {
+            let! xs = listAll $"workspaces/{workspaceId}/folders" (defaultArg ct CancellationToken.None)
+            return xs |> List.map (fun n -> string n["id"], string n["displayName"], str n "parentFolderId")
+        }
+
+    member _.CreateFolder(workspaceId: string, displayName: string, ?parentFolderId: string, ?ct) =
+        task {
+            let body = JsonObject()
+            body["displayName"] <- JsonValue.Create displayName
+            parentFolderId |> Option.iter (fun p -> body["parentFolderId"] <- JsonValue.Create p)
+            let! n = call HttpMethod.Post $"workspaces/{workspaceId}/folders" (Some body) (defaultArg ct CancellationToken.None)
+            return string n["id"]
+        }
+
+    member _.MoveItem(workspaceId: string, itemId: string, folderId: string, ?ct) =
+        task {
+            let body = JsonObject()
+            body["targetFolderId"] <- JsonValue.Create folderId
+            let! _ = call HttpMethod.Post $"workspaces/{workspaceId}/items/{itemId}/move" (Some body) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    // ---- OneLake shortcuts --------------------------------------------------------------
+
+    /// Create (or overwrite) a shortcut. `shortcut` is {name, path, target}.
+    member _.CreateShortcut(workspaceId: string, itemId: string, shortcut: JsonNode, ?ct) =
+        task {
+            let! _ =
+                call HttpMethod.Post $"workspaces/{workspaceId}/items/{itemId}/shortcuts?shortcutConflictPolicy=CreateOrOverwrite" (Some shortcut) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    /// Existing shortcuts as (path, name).
+    member _.ListShortcuts(workspaceId: string, itemId: string, ?ct) =
+        task {
+            let! xs = listAll $"workspaces/{workspaceId}/items/{itemId}/shortcuts" (defaultArg ct CancellationToken.None)
+            return xs |> List.map (fun n -> string n["path"], string n["name"])
+        }
+
+    // ---- Job scheduler ------------------------------------------------------------------
+
+    /// Create a job schedule. `jobType` is e.g. RunNotebook or Pipeline. `configuration` is the schedule body.
+    member _.CreateSchedule(workspaceId: string, itemId: string, jobType: string, configuration: JsonNode, ?ct) =
+        task {
+            let! _ =
+                call HttpMethod.Post $"workspaces/{workspaceId}/items/{itemId}/jobs/{jobType}/schedules" (Some configuration) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    member _.ListSchedules(workspaceId: string, itemId: string, jobType: string, ?ct) =
+        listAll $"workspaces/{workspaceId}/items/{itemId}/jobs/{jobType}/schedules" (defaultArg ct CancellationToken.None)
+
+    /// Run an item job on demand (e.g. RunNotebook, Pipeline).
+    member _.RunJob(workspaceId: string, itemId: string, jobType: string, ?ct) =
+        task {
+            let! _ = call HttpMethod.Post $"workspaces/{workspaceId}/items/{itemId}/jobs/instances?jobType={jobType}" None (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    // ---- Tags and domains ---------------------------------------------------------------
+
+    /// Tenant tags as (id, displayName).
+    member _.ListTags(?ct) =
+        task {
+            let! xs = listAll "tags" (defaultArg ct CancellationToken.None)
+            return xs |> List.map (fun n -> string n["id"], string n["displayName"])
+        }
+
+    /// Create tenant tags (requires Fabric admin).
+    member _.CreateTags(names: string list, ?ct) =
+        task {
+            let tags = JsonArray()
+            for n in names do
+                let o = JsonObject()
+                o["displayName"] <- JsonValue.Create n
+                tags.Add o
+            let body = JsonObject()
+            body["createTagsRequest"] <- tags
+            let! _ = call HttpMethod.Post "admin/tags/bulkCreateTags" (Some body) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    member _.ApplyTags(workspaceId: string, itemId: string, tagIds: string list, ?ct) =
+        task {
+            let body = JsonObject()
+            body["tags"] <- JsonArray(tagIds |> List.map (fun t -> JsonValue.Create t :> JsonNode) |> Array.ofList)
+            let! _ = call HttpMethod.Post $"workspaces/{workspaceId}/items/{itemId}/applyTags" (Some body) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    /// Domains as (id, displayName). Requires Fabric admin.
+    member _.ListDomains(?ct) =
+        task {
+            let! n = call HttpMethod.Get "admin/domains" None (defaultArg ct CancellationToken.None)
+            return [ for d in n["domains"].AsArray() -> string d["id"], string d["displayName"] ]
+        }
+
+    member _.AssignDomain(domainId: string, workspaceIds: string list, ?ct) =
+        task {
+            let body = JsonObject()
+            body["workspacesIds"] <- JsonArray(workspaceIds |> List.map (fun w -> JsonValue.Create w :> JsonNode) |> Array.ofList)
+            let! _ = call HttpMethod.Post $"admin/domains/{domainId}/assignWorkspaces" (Some body) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    // ---- Git integration ----------------------------------------------------------------
+
+    /// Connect the workspace to Git. `details` is gitProviderDetails; `credentials` is optional myGitCredentials.
+    member _.GitConnect(workspaceId: string, details: JsonNode, ?credentials: JsonNode, ?ct) =
+        task {
+            let body = JsonObject()
+            body["gitProviderDetails"] <- details.DeepClone()
+            credentials |> Option.iter (fun c -> body["myGitCredentials"] <- c.DeepClone())
+            let! _ = call HttpMethod.Post $"workspaces/{workspaceId}/git/connect" (Some body) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    /// Initialize the connection. Returns (requiredAction, workspaceHead, remoteCommitHash).
+    member _.GitInitialize(workspaceId: string, ?preferWorkspace: bool, ?ct) =
+        task {
+            let body = JsonObject()
+            body["initializationStrategy"] <-
+                JsonValue.Create(if defaultArg preferWorkspace true then "PreferWorkspace" else "PreferRemote")
+            let! n = call HttpMethod.Post $"workspaces/{workspaceId}/git/initializeConnection" (Some body) (defaultArg ct CancellationToken.None)
+            return
+                if isNull n then ("None", None, None)
+                else (defaultArg (str n "requiredAction") "None", str n "workspaceHead", str n "remoteCommitHash")
+        }
+
+    member _.GitCommitAll(workspaceId: string, comment: string, ?workspaceHead: string, ?ct) =
+        task {
+            let body = JsonObject()
+            body["mode"] <- JsonValue.Create "All"
+            body["comment"] <- JsonValue.Create comment
+            workspaceHead |> Option.iter (fun h -> body["workspaceHead"] <- JsonValue.Create h)
+            let! _ = call HttpMethod.Post $"workspaces/{workspaceId}/git/commitToGit" (Some body) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    member _.GitUpdateFromRemote(workspaceId: string, workspaceHead: string option, remoteCommitHash: string, ?ct) =
+        task {
+            let body = JsonObject()
+            workspaceHead |> Option.iter (fun h -> body["workspaceHead"] <- JsonValue.Create h)
+            body["remoteCommitHash"] <- JsonValue.Create remoteCommitHash
+            let policy = JsonObject()
+            policy["conflictResolutionType"] <- JsonValue.Create "Workspace"
+            policy["conflictResolutionPolicy"] <- JsonValue.Create "PreferRemote"
+            body["conflictResolution"] <- policy
+            let! _ = call HttpMethod.Post $"workspaces/{workspaceId}/git/updateFromGit" (Some body) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    /// Current Git connection state: NotConnected, Connected or ConnectedAndInitialized.
+    member _.GitConnectionState(workspaceId: string, ?ct) =
+        task {
+            let! n = call HttpMethod.Get $"workspaces/{workspaceId}/git/connection" None (defaultArg ct CancellationToken.None)
+            return if isNull n then "NotConnected" else defaultArg (str n "gitConnectionState") "NotConnected"
+        }
+
+    // ---- Deployment pipelines -----------------------------------------------------------
+
+    /// Deployment pipelines as (id, displayName).
+    member _.ListDeploymentPipelines(?ct) =
+        task {
+            let! xs = listAll "deploymentPipelines" (defaultArg ct CancellationToken.None)
+            return xs |> List.map (fun n -> string n["id"], string n["displayName"])
+        }
+
+    member _.CreateDeploymentPipeline(displayName: string, stages: string list, ?ct) =
+        task {
+            let arr = JsonArray()
+            for s in stages do
+                let o = JsonObject()
+                o["displayName"] <- JsonValue.Create s
+                o["isPublic"] <- JsonValue.Create false
+                arr.Add o
+            let body = JsonObject()
+            body["displayName"] <- JsonValue.Create displayName
+            body["stages"] <- arr
+            let! n = call HttpMethod.Post "deploymentPipelines" (Some body) (defaultArg ct CancellationToken.None)
+            return string n["id"]
+        }
+
+    /// Stages as (id, displayName, order, workspaceId).
+    member _.ListStages(pipelineId: string, ?ct) =
+        task {
+            let! xs = listAll $"deploymentPipelines/{pipelineId}/stages" (defaultArg ct CancellationToken.None)
+            return
+                xs
+                |> List.map (fun n -> string n["id"], string n["displayName"], int (n["order"].GetValue<int>()), str n "workspaceId")
+                |> List.sortBy (fun (_, _, o, _) -> o)
+        }
+
+    member _.AssignStageWorkspace(pipelineId: string, stageId: string, workspaceId: string, ?ct) =
+        task {
+            let body = JsonObject()
+            body["workspaceId"] <- JsonValue.Create workspaceId
+            let! _ = call HttpMethod.Post $"deploymentPipelines/{pipelineId}/stages/{stageId}/assignWorkspace" (Some body) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    /// Deploy every item from one stage to the next.
+    member _.DeployStage(pipelineId: string, sourceStageId: string, targetStageId: string, ?note: string, ?ct) =
+        task {
+            let body = JsonObject()
+            body["sourceStageId"] <- JsonValue.Create sourceStageId
+            body["targetStageId"] <- JsonValue.Create targetStageId
+            note |> Option.iter (fun n -> body["note"] <- JsonValue.Create n)
+            let! _ = call HttpMethod.Post $"deploymentPipelines/{pipelineId}/deploy" (Some body) (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    // ---- Misc item operations -----------------------------------------------------------
+
+    member _.ProvisionIdentity(workspaceId: string, ?ct) =
+        task {
+            let! _ = call HttpMethod.Post $"workspaces/{workspaceId}/provisionIdentity" None (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    member _.PublishEnvironment(workspaceId: string, environmentId: string, ?ct) =
+        task {
+            let! _ = call HttpMethod.Post $"workspaces/{workspaceId}/environments/{environmentId}/staging/publish" None (defaultArg ct CancellationToken.None)
+            return ()
+        }
+
+    member _.StartMirroring(workspaceId: string, mirroredDatabaseId: string, ?ct) =
+        task {
+            let! _ = call HttpMethod.Post $"workspaces/{workspaceId}/mirroredDatabases/{mirroredDatabaseId}/startMirroring" None (defaultArg ct CancellationToken.None)
+            return ()
+        }

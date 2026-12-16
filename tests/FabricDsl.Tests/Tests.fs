@@ -251,3 +251,175 @@ let ``client raises FabricApiError with error code`` () =
         Assert.Equal(HttpStatusCode.BadRequest, status)
         Assert.Equal("InvalidInput", code)
     | other -> failwithf "unexpected %O" other
+
+// ---------- Full feature surface ----------
+
+let full =
+    fabric {
+        workspace "Contoso Full"
+        description "Everything"
+        capacity "contosof64"
+        adminGroup "g1"
+        viewerGroup "g2"
+        workspaceIdentity
+        tags [ "finance"; "gold" ]
+        domain "Sales"
+        folder "Bronze/Raw" [ "RawLake" ]
+        prune
+
+        lakehouse "RawLake" {
+            shortcut "Ext" "Tables" "SalesLake" "Tables/Orders"
+        }
+        lakehouse "SalesLake"
+        warehouse "SalesWh"
+
+        environment "SparkEnv" {
+            runtime "1.3"
+            pip "pandas" "2.2.0"
+        }
+
+        notebook "LoadSales" {
+            lakehouse "SalesLake"
+            useEnvironment "SparkEnv"
+            daily [ "06:00" ]
+            cell "print(1)"
+        }
+
+        pipeline "Nightly" {
+            runNotebook "LoadSales"
+            refreshModel "Sales"
+            daily [ "02:00" ]
+        }
+
+        semanticModel "Sales" {
+            directLake "SalesLake"
+            dateTable "Calendar" "Orders.OrderDate"
+            dailyRefresh [ "07:00" ]
+
+            table "Orders" {
+                column "CustomerId" Int64 |> hidden
+                column "OrderDate" DateTime
+                column "Amount" Decimal |> formatted "#,0.00"
+                measure "Revenue" (Sum "Amount") |> displayFolder "KPIs"
+            }
+
+            table "Customers" {
+                column "CustomerId" Int64
+                column "Country" String
+                column "City" String
+                hierarchy "Geo" [ "Country"; "City" ]
+            }
+
+            relate "Orders.CustomerId" "Customers.CustomerId"
+
+            role "EU" {
+                filter "Customers" "[Country] = \"DE\""
+            }
+
+            calculationGroup "Time" [ "Current", "SELECTEDMEASURE()" ]
+        }
+
+        report "SalesReport" "Sales" {
+            page "Overview" [ card "Orders.Revenue"; barChart "Orders.Revenue" "Customers.Country" ]
+        }
+
+        variables "Config" {
+            stringVar "Env" "dev"
+        }
+    }
+
+[<Fact>]
+let ``full DSL validates and populates every item`` () =
+    Assert.True(List.isEmpty (Fabric.validate full), String.concat " | " (Fabric.validate full))
+    Assert.Equal(Some "Everything", full.Description)
+    Assert.True full.WorkspaceIdentity
+    Assert.True full.Prune
+    Assert.Equal<string list>([ "finance"; "gold" ], full.Tags)
+    Assert.Single full.Environments |> ignore
+    Assert.Single full.Pipelines |> ignore
+    Assert.Single full.Reports |> ignore
+    Assert.Single full.VariableLibraries |> ignore
+    Assert.Equal<string list>([ "SalesWh" ], full.Warehouses)
+
+[<Fact>]
+let ``full TMDL renders roles, hierarchies, formats and calc groups`` () =
+    let m = full.Models.Head
+    let all = Fabric.tmdl m |> List.map (fun p -> p.Content) |> String.concat "\n"
+    Assert.Contains("hierarchy Geo", all)
+    Assert.Contains("role EU", all)
+    Assert.Contains("formatString: #,0.00", all)
+    Assert.Contains("displayFolder: KPIs", all)
+    Assert.Contains("isHidden", all)
+    Assert.Contains("calculationGroup", all)
+
+[<Fact>]
+let ``import mode emits import partitions`` () =
+    let m =
+        semanticModel "M" {
+            importFrom "L"
+            table "T" { column "A" Int64 }
+        }
+    let all = Fabric.tmdl m |> List.map (fun p -> p.Content) |> String.concat "\n"
+    Assert.Contains("mode: import", all)
+
+[<Fact>]
+let ``full offline plan includes the new steps`` () =
+    let p = Fabric.planOffline full
+    Assert.True(List.isEmpty p.Errors, String.concat " | " p.Errors)
+    let has f = p.Steps |> List.exists f
+    Assert.True(has (function ProvisionIdentity -> true | _ -> false), "identity")
+    Assert.True(has (function AssignDomain "Sales" -> true | _ -> false), "domain")
+    Assert.True(has (function CreateFolder "Bronze/Raw" -> true | _ -> false), "folder")
+    Assert.True(has (function CreateShortcut("RawLake", _) -> true | _ -> false), "shortcut")
+    Assert.True(has (function PublishEnvironment "SparkEnv" -> true | _ -> false), "env")
+    Assert.True(has (function SetSchedule(NotebookItem, "LoadSales", _) -> true | _ -> false), "nb schedule")
+    Assert.True(has (function SetSchedule(DataPipelineItem, "Nightly", _) -> true | _ -> false), "pipeline schedule")
+    Assert.True(has (function SetRefreshSchedule("Sales", _) -> true | _ -> false), "refresh")
+    Assert.True(has (function CreateItem(ReportItem, "SalesReport") -> true | _ -> false), "report")
+    Assert.True(has (function ApplyTags _ -> true | _ -> false), "tags")
+
+[<Fact>]
+let ``prune deletes undeclared items`` () =
+    let observed =
+        { ObservedState.empty with
+            Workspace = Some { Id = "ws"; DisplayName = "Contoso Full"; CapacityId = Some "cap1" }
+            Capacities = [ { Id = "cap1"; DisplayName = "contosof64"; Sku = "F64"; State = "Active" } ]
+            Items = [ { Id = "9"; DisplayName = "Stale"; Type = "Notebook" } ] }
+    let p = Deploy.plan full observed
+    Assert.Contains(DeleteItem("Notebook", "Stale"), p.Steps)
+
+[<Fact>]
+let ``validation catches bad role, hierarchy and pipeline references`` () =
+    let bad =
+        fabric {
+            workspace "W"
+            pipeline "P" { runNotebook "Ghost" }
+            semanticModel "M" {
+                table "T" {
+                    column "A" Int64
+                    hierarchy "H" [ "A"; "Missing" ]
+                }
+                role "R" { filter "Nope" "TRUE()" }
+            }
+        }
+    let errors = Fabric.validate bad
+    Assert.Contains(errors, fun e -> e.Contains "Ghost")
+    Assert.Contains(errors, fun e -> e.Contains "Missing")
+    Assert.Contains(errors, fun e -> e.Contains "Nope")
+
+[<Fact>]
+let ``exportGit writes every new item kind`` () =
+    let dir = Path.Combine(Path.GetTempPath(), "fabricdsl-full-" + Guid.NewGuid().ToString "N")
+    try
+        let files = Fabric.exportGit dir full |> List.map (fun f -> Path.GetRelativePath(dir, f).Replace('\\', '/'))
+        let has (prefix: string) = Assert.Contains(files, fun f -> f.StartsWith prefix)
+        has "Nightly.DataPipeline/"
+        has "SalesReport.Report/"
+        has "SparkEnv.Environment/"
+        has "Config.VariableLibrary/"
+        has "SalesWh.Warehouse/"
+        let pipelineJson = File.ReadAllText(Directory.GetFiles(Path.Combine(dir, "Nightly.DataPipeline"), "*.json") |> Array.head)
+        Assert.Contains("TridentNotebook", pipelineJson)
+        Assert.Contains("LoadSales", File.ReadAllText(Path.Combine(dir, "parameter.yml")) + pipelineJson)
+    finally
+        if Directory.Exists dir then Directory.Delete(dir, true)
